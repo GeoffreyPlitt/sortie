@@ -70,13 +70,28 @@ type pullRequestResponse struct {
 	} `json:"base"`
 }
 
+// pullRequestCacheSize bounds the pull request bodies kept for
+// conditional reads, one per pull request polled.
+const pullRequestCacheSize = 256
+
 // fetchPullRequest issues GET /repos/{owner}/{repo}/pulls/{prNumber}
-// and decodes the response into pullRequestResponse.
+// and decodes the response into pullRequestResponse. The read is
+// conditional on the last ETag seen for the pull request, so an
+// unchanged pull request costs GitHub's rate limit nothing and reuses
+// the cached body.
 func (a *GitHubSCMAdapter) fetchPullRequest(ctx context.Context, prNumber int, owner, repo string) (pullRequestResponse, error) {
 	path := fmt.Sprintf("/repos/%s/%s/pulls/%d", url.PathEscape(owner), url.PathEscape(repo), prNumber)
-	body, _, err := a.client.Get(ctx, path, nil)
+	etag, cachedBody, cacheHit := a.prCache.lookupBody(path)
+	body, responseETag, notModified, err := a.client.GetConditional(ctx, path, etag, nil)
 	if err != nil {
 		return pullRequestResponse{}, scmcore.ToSCMError(err)
+	}
+	switch {
+	case notModified && cacheHit:
+		a.prCache.touch(path)
+		body = cachedBody
+	case !notModified && responseETag != "":
+		a.prCache.putBody(path, responseETag, body)
 	}
 	var pr pullRequestResponse
 	if jsonErr := json.Unmarshal(body, &pr); jsonErr != nil {

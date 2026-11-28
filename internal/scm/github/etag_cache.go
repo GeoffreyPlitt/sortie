@@ -6,12 +6,14 @@ import (
 )
 
 // etagEntry holds the cached ETag value and the label names and closed flag
-// of a single GitHub issue endpoint response. It keeps no derived state, so a
-// 304 is derived under the state vocabulary in force when it arrives.
+// of a single GitHub issue endpoint response, or the raw body of another
+// endpoint's response. It keeps no derived state, so a 304 is derived under
+// the state vocabulary in force when it arrives.
 type etagEntry struct {
 	etag       string   // ETag header value (opaque string from GitHub)
 	labels     []string // label names from the cached response
 	closed     bool     // whether the cached response was a closed issue
+	body       []byte   // raw response body, for entries stored by putBody
 	accessedAt uint64   // monotonic counter value at last access (for LRU eviction)
 }
 
@@ -51,16 +53,46 @@ func (c *etagCache) lookup(path string) (etag string, labels []string, closed bo
 // put inserts or updates a cache entry. If the cache is at capacity,
 // the least-recently-accessed entry is evicted first.
 func (c *etagCache) put(path, etag string, labels []string, closed bool) {
+	c.store(path, etagEntry{etag: etag, labels: labels, closed: closed})
+}
+
+// lookupBody returns the cached ETag and raw body stored by putBody for
+// the given path. Returns ok false on cache miss or a nil cache.
+func (c *etagCache) lookupBody(path string) (etag string, body []byte, ok bool) {
+	if c == nil || c.maxSize == 0 {
+		return "", nil, false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	e, ok := c.entries[path]
+	if !ok || e.body == nil {
+		return "", nil, false
+	}
+	return e.etag, e.body, true
+}
+
+// putBody inserts or updates an entry holding a raw response body. A nil
+// cache is a no-op.
+func (c *etagCache) putBody(path, etag string, body []byte) {
+	if c == nil {
+		return
+	}
+	c.store(path, etagEntry{etag: etag, body: body})
+}
+
+// store inserts or updates entry e under path, evicting the
+// least-recently-accessed entry first when the cache is at capacity.
+func (c *etagCache) store(path string, e etagEntry) {
 	if c.maxSize == 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	now := c.clock.Add(1)
+	e.accessedAt = c.clock.Add(1)
 
 	if _, exists := c.entries[path]; exists {
-		c.entries[path] = etagEntry{etag: etag, labels: labels, closed: closed, accessedAt: now}
+		c.entries[path] = e
 		return
 	}
 
@@ -77,14 +109,14 @@ func (c *etagCache) put(path, etag string, labels []string, closed bool) {
 		delete(c.entries, oldestKey)
 	}
 
-	c.entries[path] = etagEntry{etag: etag, labels: labels, closed: closed, accessedAt: now}
+	c.entries[path] = e
 }
 
 // touch updates the accessedAt timestamp for an existing entry,
 // called on 304 hits to refresh LRU ordering. No-op if the entry
 // does not exist.
 func (c *etagCache) touch(path string) {
-	if c.maxSize == 0 {
+	if c == nil || c.maxSize == 0 {
 		return
 	}
 	c.mu.Lock()

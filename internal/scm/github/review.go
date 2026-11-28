@@ -60,6 +60,7 @@ type GitHubSCMAdapter struct {
 	client        *httpkit.Client
 	graphqlClient *httpkit.Client
 	baseURL       string
+	prCache       *etagCache // pull request bodies for conditional reads; nil disables
 }
 
 // NewGitHubSCMAdapter creates a [GitHubSCMAdapter] from adapter-specific
@@ -102,6 +103,7 @@ func NewGitHubSCMAdapter(adapterConfig map[string]any) (domain.SCMAdapter, error
 	adapter := &GitHubSCMAdapter{
 		client:  newGitHubClient(endpoint, apiKey, userAgent),
 		baseURL: endpoint,
+		prCache: newETagCache(pullRequestCacheSize),
 	}
 	adapter.graphqlClient = newGitHubClient(adapter.graphqlBasePath(), apiKey, userAgent)
 	return adapter, nil

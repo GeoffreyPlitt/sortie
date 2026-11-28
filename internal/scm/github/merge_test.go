@@ -1496,3 +1496,65 @@ func TestSplitScopes(t *testing.T) {
 		})
 	}
 }
+
+// TestFetchPullRequest_ConditionalReusesCachedBody checks that a pull
+// request read sends the last ETag and decodes the cached body on a 304,
+// and that a changed pull request replaces the cached entry.
+func TestFetchPullRequest_ConditionalReusesCachedBody(t *testing.T) {
+	t.Parallel()
+
+	var hits atomic.Int32
+	var gotIfNoneMatch []string
+	etag := `W/"v1"`
+	body := `{"mergeable_state":"clean","head":{"sha":"aaa"}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		gotIfNoneMatch = append(gotIfNoneMatch, r.Header.Get("If-None-Match"))
+		if r.Header.Get("If-None-Match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", etag)
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(body)) //nolint:errcheck // test helper
+	}))
+	defer srv.Close()
+
+	a := newTestSCMAdapter(t, srv.URL)
+	ctx := t.Context()
+
+	for i := range 2 {
+		pr, err := a.fetchPullRequest(ctx, 7, "o", "r")
+		if err != nil {
+			t.Fatalf("read %d: %v", i+1, err)
+		}
+		if pr.MergeableState != "clean" || pr.Head.SHA != "aaa" {
+			t.Errorf("read %d = %+v, want mergeable_state clean, head aaa", i+1, pr)
+		}
+	}
+
+	etag = `W/"v2"`
+	body = `{"mergeable_state":"dirty","head":{"sha":"bbb"}}`
+	pr, err := a.fetchPullRequest(ctx, 7, "o", "r")
+	if err != nil {
+		t.Fatalf("read 3: %v", err)
+	}
+	if pr.MergeableState != "dirty" || pr.Head.SHA != "bbb" {
+		t.Errorf("read 3 = %+v, want the changed pull request", pr)
+	}
+	pr, err = a.fetchPullRequest(ctx, 7, "o", "r")
+	if err != nil {
+		t.Fatalf("read 4: %v", err)
+	}
+	if pr.MergeableState != "dirty" {
+		t.Errorf("read 4 = %+v, want the cached changed pull request", pr)
+	}
+
+	want := []string{"", `W/"v1"`, `W/"v1"`, `W/"v2"`}
+	if strings.Join(gotIfNoneMatch, "|") != strings.Join(want, "|") {
+		t.Errorf("If-None-Match sent = %q, want %q", gotIfNoneMatch, want)
+	}
+	if got := hits.Load(); got != 4 {
+		t.Errorf("server hits = %d, want 4", got)
+	}
+}
