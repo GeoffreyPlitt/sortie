@@ -37,6 +37,11 @@ type ErrorClassifier func(resp *http.Response, method, path string) error
 // TransportClassifier maps a transport or body-read failure to a caller-defined error.
 type TransportClassifier func(err error, method, path string) error
 
+// Reauthorizer is called when a request is refused with HTTP 401. It
+// receives the refused request; returning true sends the request once
+// more, authorized again.
+type Reauthorizer func(refused *http.Request) bool
+
 // RequestGate decides whether a request may be sent. A non-nil error is
 // returned to the caller in place of sending the request.
 type RequestGate func(method, path string) error
@@ -61,6 +66,10 @@ type ClientOptions struct {
 	// Gate, when set, is consulted before each request; its error is
 	// returned without a request being sent.
 	Gate RequestGate
+
+	// Reauthorize, when set, is consulted on HTTP 401; see [Reauthorizer].
+	// A request whose body cannot be replayed is not retried.
+	Reauthorize Reauthorizer
 }
 
 // Client executes HTTP requests with caller-provided authorization and error mapping.
@@ -71,6 +80,7 @@ type Client struct {
 	classifyError     ErrorClassifier
 	classifyTransport TransportClassifier
 	gate              RequestGate
+	reauthorize       Reauthorizer
 }
 
 // NewClient constructs a [Client] from the provided options.
@@ -82,6 +92,7 @@ func NewClient(opts ClientOptions) *Client {
 		classifyError:     opts.ClassifyError,
 		classifyTransport: opts.ClassifyTransport,
 		gate:              opts.Gate,
+		reauthorize:       opts.Reauthorize,
 	}
 }
 
@@ -245,11 +256,48 @@ func (c *Client) do(ctx context.Context, method, path, reqURL string, body io.Re
 			return nil, err
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, method, reqURL, body)
+	req, err := c.newRequest(ctx, method, reqURL, body, contentType, ifNoneMatch)
 	if err != nil {
 		return nil, c.classifyTransportFailure(ctx, err, method, path)
 	}
 
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, c.classifyTransportFailure(ctx, err, method, path)
+	}
+	if resp.StatusCode != http.StatusUnauthorized || c.reauthorize == nil {
+		return resp, nil
+	}
+	if body != nil && req.GetBody == nil {
+		return resp, nil
+	}
+	if !c.reauthorize(req) {
+		return resp, nil
+	}
+	var retryBody io.Reader
+	if body != nil {
+		if retryBody, err = req.GetBody(); err != nil {
+			return resp, nil
+		}
+	}
+	retry, err := c.newRequest(ctx, method, reqURL, retryBody, contentType, ifNoneMatch)
+	if err != nil {
+		return resp, nil
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	resp, err = c.httpClient.Do(retry)
+	if err != nil {
+		return nil, c.classifyTransportFailure(ctx, err, method, path)
+	}
+	return resp, nil
+}
+
+func (c *Client) newRequest(ctx context.Context, method, reqURL string, body io.Reader, contentType, ifNoneMatch string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, body)
+	if err != nil {
+		return nil, err
+	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -259,12 +307,7 @@ func (c *Client) do(ctx context.Context, method, path, reqURL string, body io.Re
 	if c.authorize != nil {
 		c.authorize(req)
 	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, c.classifyTransportFailure(ctx, err, method, path)
-	}
-	return resp, nil
+	return req, nil
 }
 
 func (c *Client) buildURL(path string, params url.Values) string {

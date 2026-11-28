@@ -750,3 +750,51 @@ func TestClient_Gate_refusesWithoutSending(t *testing.T) {
 		t.Errorf("gate saw %q, want %q", got, want)
 	}
 }
+
+func TestClient_Reauthorize_retriesOnceWithBody(t *testing.T) {
+	t.Parallel()
+
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, r.Header.Get("Authorization")+" "+string(b))
+		if r.Header.Get("Authorization") == "new" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	var token atomic.Value
+	token.Store("old")
+	var asked atomic.Int32
+	client := mustClient(t, ClientOptions{
+		BaseURL:   srv.URL,
+		Authorize: func(r *http.Request) { r.Header.Set("Authorization", token.Load().(string)) },
+		Reauthorize: func(refused *http.Request) bool {
+			asked.Add(1)
+			token.Store("new")
+			return refused.Header.Get("Authorization") != "new"
+		},
+	})
+
+	if _, err := client.Send(context.Background(), http.MethodPost, "/x", strings.NewReader("payload")); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if want := "old payload|new payload"; strings.Join(bodies, "|") != want {
+		t.Errorf("requests = %q, want %q", bodies, want)
+	}
+
+	// A body that cannot be replayed is not retried.
+	bodies = nil
+	token.Store("old")
+	asked.Store(0)
+	_, err := client.Send(context.Background(), http.MethodPost, "/x", io.MultiReader(strings.NewReader("once")))
+	if err == nil {
+		t.Fatal("Send with an unreplayable body: nil error, want the 401")
+	}
+	if len(bodies) != 1 || asked.Load() != 0 {
+		t.Errorf("requests = %q, reauthorize calls = %d; want one request and no reauthorize", bodies, asked.Load())
+	}
+}
