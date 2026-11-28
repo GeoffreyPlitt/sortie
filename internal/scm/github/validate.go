@@ -16,6 +16,13 @@ func validateConfig(fields registry.TrackerConfigFields) []registry.ValidationDi
 	diags = append(diags, validateEndpoint(fields.Endpoint)...)
 	diags = append(diags, registry.DiagOwnerRepoProject(fields.Project)...)
 	diags = append(diags, validateAPIKeyHint(fields.APIKey)...)
+	if err := validateAPIKeyFile(fields.APIKey); err != nil {
+		diags = append(diags, registry.ValidationDiag{
+			Severity: "error",
+			Check:    "tracker.api_key.file",
+			Message:  "tracker." + err.Error(),
+		})
+	}
 	// The untrimmed-element diagnostic is warning-severity because
 	// [NewGitHubAdapter] lowercases each configured state without trimming
 	// and construction proceeds, so a padded value never aborts startup;

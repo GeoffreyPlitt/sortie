@@ -11,16 +11,22 @@ import (
 	"github.com/sortie-ai/sortie/internal/httpkit"
 )
 
-func newGitHubClient(baseURL, token, userAgent string) *httpkit.Client {
+// newGitHubClient builds a client authorized by apiKey: a token, or
+// "file:/abs/path" for a token read from that file (see [tokenSource]).
+// The rate-limit gate is keyed by apiKey as configured, so a rotated
+// token keeps the limit of the token it replaced.
+func newGitHubClient(baseURL, apiKey, userAgent string) *httpkit.Client {
 	trimmedBaseURL := strings.TrimRight(baseURL, "/")
-	authorization := "Bearer " + token
-	gate := sharedRateLimitGate(trimmedBaseURL, token)
+	tokens := newTokenSource(apiKey)
+	gate := sharedRateLimitGate(trimmedBaseURL, apiKey)
 
 	return httpkit.NewClient(httpkit.ClientOptions{
 		BaseURL: trimmedBaseURL,
 		Timeout: 30 * time.Second,
 		Authorize: func(req *http.Request) {
-			req.Header.Set("Authorization", authorization)
+			if token, err := tokens.get(); err == nil {
+				req.Header.Set("Authorization", "Bearer "+token)
+			}
 			req.Header.Set("Accept", "application/vnd.github+json")
 			req.Header.Set("X-GitHub-Api-Version", "2026-03-10")
 			req.Header.Set("User-Agent", userAgent)
@@ -31,7 +37,24 @@ func newGitHubClient(baseURL, token, userAgent string) *httpkit.Client {
 			return err
 		},
 		ClassifyTransport: httpkit.ClassifyTransport,
-		Gate:              gate.check,
+		Gate: func(method, path string) error {
+			if err := gate.check(method, path); err != nil {
+				return err
+			}
+			if _, err := tokens.get(); err != nil {
+				return &domain.TrackerError{
+					Kind:    domain.ErrTrackerAuth,
+					Message: fmt.Sprintf("%s %s: no token: %v", method, path, err),
+				}
+			}
+			return nil
+		},
+		// A 401 re-reads a token file at once and retries when the token
+		// it holds is not the one refused, as when it rotated mid-flight.
+		Reauthorize: func(refused *http.Request) bool {
+			token, err := tokens.refresh()
+			return err == nil && refused.Header.Get("Authorization") != "Bearer "+token
+		},
 	})
 }
 

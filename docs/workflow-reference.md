@@ -255,6 +255,8 @@ tracker:
 
 The `api_key` field uses full environment expansion (`$VAR`, `${VAR}`, and mixed content at any position in the string). All other `$VAR`-supporting fields in `tracker` use targeted resolution: if the trimmed value starts with `$`, the entire string is expanded via `os.ExpandEnv` (for example, `$HOST/api/rest` expands as expected). Values that do not start with `$` are returned unchanged, preserving literal URI strings.
 
+**GitHub token file:** for the `github` adapter, an `api_key` that resolves to `file:/abs/path` names a file holding the token instead of the token itself, for a token that rotates, such as a GitHub App installation token a supervisor rewrites. Every GitHub client reads the file when it needs the token, trimming whitespace, and reads it again when its modification time or size changes or 30 seconds have passed. A request refused with HTTP 401 reads the file at once and is retried once when the file holds a different token. The rate-limit hold is kept per configured `api_key`, so a rotated token does not lift it. `sortie validate` and startup report `tracker.api_key.file` as an error when the path is not absolute or the file is missing, unreadable, or empty.
+
 **Linear tracker (`kind: linear`):**
 
 The Linear adapter talks to Linear's single GraphQL endpoint. Configure it with the same generic `tracker.*` fields used for every adapter; the Linear-specific interpretation of those fields is:
