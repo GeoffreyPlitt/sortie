@@ -1488,6 +1488,49 @@ func TestRunWorkerAttempt(t *testing.T) {
 		}
 	})
 
+	t.Run("tracker_state_refresh_rate_limited_keeps_running", func(t *testing.T) {
+		t.Parallel()
+
+		tmpDir := t.TempDir()
+		cfg := defaultWorkerConfig(tmpDir)
+		cfg.Agent.MaxTurns = 3
+
+		ec := newExitCapture()
+		tracker := &mockTrackerAdapter{
+			fetchStatesFn: func(_ context.Context, _ []string) (map[string]string, error) {
+				return nil, fmt.Errorf("wrapped: %w", &domain.TrackerError{
+					Kind:           domain.ErrTrackerAPI,
+					Message:        "GET /repos/o/r/issues/1: rate limited until 2026-01-01T00:00:00Z (request not sent)",
+					Status:         403,
+					RateLimitReset: time.Now().Add(time.Hour),
+				})
+			},
+		}
+
+		deps := WorkerDeps{
+			TrackerAdapter:         tracker,
+			AgentAdapter:           &mockAgentAdapter{},
+			ConfigFunc:             func() config.ServiceConfig { return cfg },
+			PromptTemplateByIDFunc: func(_ string) *prompt.Template { return mustParseTemplate(t, "{{ .issue.title }}") },
+			OnEvent:                func(_ string, _ domain.AgentEvent) {},
+			OnExit:                 ec.onExit,
+			Logger:                 discardLogger(),
+		}
+
+		RunWorkerAttempt(context.Background(), workerTestIssue(), nil, deps)
+
+		result := ec.waitResult(t)
+		if result.ExitKind != WorkerExitNormal {
+			t.Errorf("ExitKind = %q, want %q (error: %v)", result.ExitKind, WorkerExitNormal, result.Error)
+		}
+		if result.TurnsCompleted != 3 {
+			t.Errorf("TurnsCompleted = %d, want 3 (a rate-limited refresh must not end the run)", result.TurnsCompleted)
+		}
+		if got := tracker.fetchStatesCalls.Load(); got < 2 {
+			t.Errorf("FetchIssueStatesByIDs calls = %d, want at least 2", got)
+		}
+	})
+
 	t.Run("panic_recovery", func(t *testing.T) {
 		t.Parallel()
 

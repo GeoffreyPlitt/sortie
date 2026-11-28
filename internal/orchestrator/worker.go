@@ -1632,7 +1632,10 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		if deps.Posture.DrivesIssueState() {
 			refreshed, err := deps.TrackerAdapter.FetchIssueStatesByIDs(runContextFrom(ctx), []string{issue.ID})
 			cancelledAtEnding = ctx.Err() != nil
-			if err != nil {
+			// A rate-limited refresh leaves the state unknown, not changed: the
+			// run keeps its last observed state and reconcile still stops it.
+			rateLimited := err != nil && !cancelledAtEnding && domain.IsRateLimited(err)
+			if err != nil && !rateLimited {
 				refreshErr := fmt.Errorf("issue state refresh (turn %d): %w", turnNumber, err)
 				stopSessionBestEffort(ctx, deps.AgentAdapter, session, cfg, logger)
 				finishWorkspace(workerRunOutcome(ctx, exitKindAtEnding(ctx, cancelledAtEnding), refreshErr, ""))
@@ -1657,14 +1660,22 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 				return
 			}
 
-			// An empty state may be a label edit in flight; reconcile alone
-			// stops a run whose issue lost its state label.
-			if stateStr, ok := refreshed[issue.ID]; ok && stateStr != "" {
-				issue.State = stateStr
-				observedIssueState = stateStr
-			}
+			if rateLimited {
+				logger.Warn("issue state refresh rate limited, keeping the run going",
+					slog.Int("turn_number", turnNumber),
+					slog.String("issue_state", issue.State),
+					slog.Any("error", err),
+				)
+			} else {
+				// An empty state may be a label edit in flight; reconcile alone
+				// stops a run whose issue lost its state label.
+				if stateStr, ok := refreshed[issue.ID]; ok && stateStr != "" {
+					issue.State = stateStr
+					observedIssueState = stateStr
+				}
 
-			logger.Info("issue state refreshed", slog.String("refreshed_state", issue.State))
+				logger.Info("issue state refreshed", slog.String("refreshed_state", issue.State))
+			}
 
 			if !isActiveState(issue.State, activeStates) {
 				break
