@@ -66,6 +66,11 @@ type TrackerError struct {
 	// Status is the HTTP status code that produced this error, or 0
 	// when the error did not come from an HTTP response.
 	Status int
+
+	// RateLimitReset is non-zero exactly when the tracker refused the
+	// request for a rate limit: the instant the adapter expects the limit
+	// to lift.
+	RateLimitReset time.Time
 }
 
 // Error returns a human-readable diagnostic including the error
@@ -92,6 +97,16 @@ func IsNotFound(err error) bool {
 		return false
 	}
 	return te.Kind == ErrTrackerNotFound
+}
+
+// IsRateLimited reports whether err is a [*TrackerError] refused for a
+// rate limit (a non-zero RateLimitReset). It unwraps the error chain.
+func IsRateLimited(err error) bool {
+	var te *TrackerError
+	if !errors.As(err, &te) {
+		return false
+	}
+	return !te.RateLimitReset.IsZero()
 }
 
 // AgentErrorKind enumerates the normalized error categories that

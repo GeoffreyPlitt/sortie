@@ -37,6 +37,10 @@ type ErrorClassifier func(resp *http.Response, method, path string) error
 // TransportClassifier maps a transport or body-read failure to a caller-defined error.
 type TransportClassifier func(err error, method, path string) error
 
+// RequestGate decides whether a request may be sent. A non-nil error is
+// returned to the caller in place of sending the request.
+type RequestGate func(method, path string) error
+
 // ClientOptions configures a [Client].
 type ClientOptions struct {
 	// BaseURL is prepended to relative request paths.
@@ -53,6 +57,10 @@ type ClientOptions struct {
 
 	// ClassifyTransport maps request, network, and body-read failures.
 	ClassifyTransport TransportClassifier
+
+	// Gate, when set, is consulted before each request; its error is
+	// returned without a request being sent.
+	Gate RequestGate
 }
 
 // Client executes HTTP requests with caller-provided authorization and error mapping.
@@ -62,6 +70,7 @@ type Client struct {
 	authorize         Authorizer
 	classifyError     ErrorClassifier
 	classifyTransport TransportClassifier
+	gate              RequestGate
 }
 
 // NewClient constructs a [Client] from the provided options.
@@ -72,6 +81,7 @@ func NewClient(opts ClientOptions) *Client {
 		authorize:         opts.Authorize,
 		classifyError:     opts.ClassifyError,
 		classifyTransport: opts.ClassifyTransport,
+		gate:              opts.Gate,
 	}
 }
 
@@ -230,6 +240,11 @@ func (c *Client) SendNoBody(ctx context.Context, method, path string) error {
 }
 
 func (c *Client) do(ctx context.Context, method, path, reqURL string, body io.Reader, contentType, ifNoneMatch string) (*http.Response, error) {
+	if c.gate != nil {
+		if err := c.gate(method, path); err != nil {
+			return nil, err
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, method, reqURL, body)
 	if err != nil {
 		return nil, c.classifyTransportFailure(ctx, err, method, path)

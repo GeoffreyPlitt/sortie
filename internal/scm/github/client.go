@@ -14,6 +14,7 @@ import (
 func newGitHubClient(baseURL, token, userAgent string) *httpkit.Client {
 	trimmedBaseURL := strings.TrimRight(baseURL, "/")
 	authorization := "Bearer " + token
+	gate := sharedRateLimitGate(trimmedBaseURL, token)
 
 	return httpkit.NewClient(httpkit.ClientOptions{
 		BaseURL: trimmedBaseURL,
@@ -24,8 +25,13 @@ func newGitHubClient(baseURL, token, userAgent string) *httpkit.Client {
 			req.Header.Set("X-GitHub-Api-Version", "2026-03-10")
 			req.Header.Set("User-Agent", userAgent)
 		},
-		ClassifyError:     classifyHTTPError,
+		ClassifyError: func(resp *http.Response, method, path string) error {
+			err := classifyHTTPError(resp, method, path)
+			gate.record(err, method, path)
+			return err
+		},
 		ClassifyTransport: httpkit.ClassifyTransport,
+		Gate:              gate.check,
 	})
 }
 
@@ -53,21 +59,25 @@ func classifyHTTPError(resp *http.Response, method, path string) error {
 
 	case resp.StatusCode == http.StatusForbidden:
 		if resp.Header.Get("X-Ratelimit-Remaining") == "0" {
+			reset := rateLimitResetAt(resp.Header, time.Now())
 			return &domain.TrackerError{
-				Kind:    domain.ErrTrackerAPI,
-				Message: fmt.Sprintf("%s %s: rate limited (primary)", method, path),
-				Status:  resp.StatusCode,
+				Kind:           domain.ErrTrackerAPI,
+				Message:        fmt.Sprintf("%s %s: rate limited (primary) until %s", method, path, formatReset(reset)),
+				Status:         resp.StatusCode,
+				RateLimitReset: reset,
 			}
 		}
 		if strings.Contains(strings.ToLower(detail), "rate limit") {
+			reset := rateLimitResetAt(resp.Header, time.Now())
 			message := fmt.Sprintf("%s %s: rate limited (secondary)", method, path)
 			if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
 				message += fmt.Sprintf(" (retry after %s seconds)", retryAfter)
 			}
 			return &domain.TrackerError{
-				Kind:    domain.ErrTrackerAPI,
-				Message: message,
-				Status:  resp.StatusCode,
+				Kind:           domain.ErrTrackerAPI,
+				Message:        message + " until " + formatReset(reset),
+				Status:         resp.StatusCode,
+				RateLimitReset: reset,
 			}
 		}
 		return &domain.TrackerError{
@@ -112,14 +122,16 @@ func classifyHTTPError(resp *http.Response, method, path string) error {
 		}
 
 	case resp.StatusCode == http.StatusTooManyRequests:
+		reset := rateLimitResetAt(resp.Header, time.Now())
 		message := fmt.Sprintf("%s %s: rate limited", method, path)
 		if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
 			message += fmt.Sprintf(" (retry after %s seconds)", retryAfter)
 		}
 		return &domain.TrackerError{
-			Kind:    domain.ErrTrackerAPI,
-			Message: message,
-			Status:  resp.StatusCode,
+			Kind:           domain.ErrTrackerAPI,
+			Message:        message + " until " + formatReset(reset),
+			Status:         resp.StatusCode,
+			RateLimitReset: reset,
 		}
 
 	case resp.StatusCode >= 500:

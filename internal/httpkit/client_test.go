@@ -702,3 +702,51 @@ func TestClient_GetStream_streamsWithoutBuffering(t *testing.T) {
 		t.Errorf("read received %d bytes, want all %d with no cap applied by the client", received, total)
 	}
 }
+
+func TestClient_Gate_refusesWithoutSending(t *testing.T) {
+	t.Parallel()
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	held := errors.New("held")
+	var gated []string
+	client := mustClient(t, ClientOptions{
+		BaseURL: srv.URL,
+		Gate: func(method, path string) error {
+			gated = append(gated, method+" "+path)
+			if path == "/held" {
+				return held
+			}
+			return nil
+		},
+	})
+
+	if _, _, err := client.Get(context.Background(), "/held", nil); !errors.Is(err, held) {
+		t.Errorf("Get(/held) error = %v, want %v", err, held)
+	}
+	if _, _, _, err := client.GetConditional(context.Background(), "/held", `"e"`, nil); !errors.Is(err, held) {
+		t.Errorf("GetConditional(/held) error = %v, want %v", err, held)
+	}
+	if err := client.SendNoBody(context.Background(), http.MethodDelete, "/held"); !errors.Is(err, held) {
+		t.Errorf("SendNoBody(/held) error = %v, want %v", err, held)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Errorf("server hits = %d, want 0 while gated", got)
+	}
+
+	if _, _, err := client.Get(context.Background(), "/open", nil); err != nil {
+		t.Errorf("Get(/open) error = %v, want nil", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Errorf("server hits = %d, want 1", got)
+	}
+	want := "GET /held|GET /held|DELETE /held|GET /open"
+	if got := strings.Join(gated, "|"); got != want {
+		t.Errorf("gate saw %q, want %q", got, want)
+	}
+}
